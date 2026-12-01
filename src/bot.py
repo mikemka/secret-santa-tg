@@ -1,6 +1,7 @@
 from aiohttp import web
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from database.actions import init_db, shutdown_db
@@ -9,6 +10,14 @@ from handlers import routers
 import logging
 import settings
 import sys
+
+
+def create_bot() -> Bot:
+    return Bot(
+        settings.TOKEN,
+        session=AiohttpSession(proxy=settings.PROXY),
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML)
+    )
 
 
 async def on_startup(bot: Bot) -> None:
@@ -28,10 +37,7 @@ def run_with_webhooks() -> None:
     dp.startup.register(on_startup)
     
     dp.include_routers(*routers)
-    bot = Bot(
-        settings.TOKEN,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML)
-    )
+    bot = create_bot()
     
     app = web.Application()
     
@@ -54,10 +60,7 @@ def run_with_webhooks() -> None:
 
 
 async def run_with_polling() -> None:
-    bot = Bot(
-        settings.TOKEN,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML)
-    )
+    bot = create_bot()
     
     dp = Dispatcher()
     dp.include_routers(*routers)

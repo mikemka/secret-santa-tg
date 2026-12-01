@@ -22,6 +22,7 @@ USE_WEBHOOK = literal_eval(getenv('USE_WEBHOOK').title())
 # * Telegram
 
 TOKEN = getenv('TOKEN')
+PROXY = getenv('PROXY', '').strip().replace(r'\://', '://', 1) or None
 ADMIN_GROUP_ID = int(getenv('ADMIN_GROUP_ID'))
 
 # * Telegram Webhook
