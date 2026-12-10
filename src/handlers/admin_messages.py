@@ -1,8 +1,10 @@
 from aiogram import F, Router
+from aiogram.exceptions import TelegramAPIError
 from aiogram.types import BufferedInputFile, Message
 from aiogram.filters import Command, CommandObject
 from database.actions import get_or_create_user
 from database.models import User, Message as ModelMessage
+from handlers.assignments import is_blocked_error
 from datetime import datetime
 import keyboards
 import settings
@@ -33,9 +35,12 @@ async def start_event(message: Message) -> None:
                 chat_id=user.tg_id,
                 text=settings.TEXT_USER_TESTING_MESSAGE,
             )
-        except:
-            await message.answer(text=f'Заблокировал бота {user.tg_id} {user}')
-            await user.delete()
+        except (TelegramAPIError, OSError) as error:
+            if not is_blocked_error(error) or user.secret_user_id is not None:
+                await message.answer(text=f'Не удалось проверить участника {user.tg_id}. Жеребьёвка остановлена.')
+                return
+            await message.answer(text=f'Заблокировал бота {user.tg_id}')
+            await User.filter(id=user.id).update(confirmed=False, status='blocked')
             n += 1
 
     await message.answer(text=settings.TEXT_ADMIN_START_EVENT_USERS_DELETED.format(n=n))
@@ -43,6 +48,9 @@ async def start_event(message: Message) -> None:
     users = User.filter(confirmed=True)
 
     users = [user async for user in users]
+    if len(users) < 2:
+        await message.answer(text='Для жеребьёвки нужно хотя бы два участника.')
+        return
     shuffle(users)
 
     await message.answer(text=settings.TEXT_ADMIN_START_EVENT_USERS_SHUFFLED)

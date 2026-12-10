@@ -1,22 +1,38 @@
+import logging
+from datetime import datetime
+from html import escape
+
 from aiogram import F, Router
-from aiogram.types import Message
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
+from aiogram.types import Message
+
 from database.actions import get_or_create_user
 from database.models import User, Message as ModelMessage
-from datetime import datetime
+from handlers.assignments import handle_block, is_blocked_error
 import keyboards
 import settings
 
 
 router = Router(name=__name__)
+logger = logging.getLogger(__name__)
+PAIR_UNAVAILABLE = 'Не удалось найти вашу пару. Обратитесь к организатору игры.'
+
+
+async def show_recipient(message: Message, user: User) -> None:
+    recipient = await User.get_or_none(id=user.secret_user_id, confirmed=True)
+    if recipient is None:
+        await message.answer(text=PAIR_UNAVAILABLE)
+        return
+    await message.answer(text=settings.TEXT_EVENT_STARTED.format(user=recipient))
 
 
 @router.message(Command(commands=['start', 'help']))
 async def start(message: Message) -> None:
     user = await get_or_create_user(message.from_user)
     
-    if user.confirmed and not settings.REGISTRATION_START_DATE <= datetime.now() <= settings.REGISTRATION_END_DATE:
-        await message.answer(text=settings.TEXT_EVENT_STARTED.format(user=await User.get(id=user.secret_user_id)))
+    if user.confirmed and user.secret_user_id:
+        await show_recipient(message, user)
         return
 
     if not settings.REGISTRATION_START_DATE <= datetime.now() <= settings.REGISTRATION_END_DATE:
@@ -25,7 +41,7 @@ async def start(message: Message) -> None:
 
     if not user.name and not user.status:
         await message.answer(
-            text=settings.TEXT_START.format(user=user),
+            text=settings.TEXT_START.format(user=escape(str(user))),
             reply_markup=keyboards.start_registration,
         )
     
@@ -58,7 +74,7 @@ async def send_santa(message: Message) -> None:
         return
 
     user.status = 'send-santa'
-    await user.save()
+    await user.save(update_fields=['status'])
 
     await message.bot.send_message(
         chat_id=user.tg_id,
@@ -73,7 +89,7 @@ async def send_recipient(message: Message) -> None:
         return
 
     user.status = 'send-recipient'
-    await user.save()
+    await user.save(update_fields=['status'])
 
     await message.bot.send_message(
         chat_id=user.tg_id,
@@ -88,7 +104,7 @@ async def cancel_command(message: Message) -> None:
         return
 
     user.status = ''
-    await user.save()
+    await user.save(update_fields=['status'])
 
     await message.bot.send_message(
         chat_id=user.tg_id,
@@ -153,56 +169,54 @@ async def process_registration(message: Message) -> None:
         )
 
 
+async def relay_message(message: Message, user: User) -> None:
+    if not message.text:
+        await message.answer(text='Пришлите текстовое сообщение или используйте /cancel.')
+        return
+
+    if user.status == 'send-santa':
+        targets = await User.filter(confirmed=True, secret_user_id=user.id).limit(2)
+        template = settings.TEXT_MESSAGE_FROM_RECIPIENT
+    else:
+        targets = await User.filter(confirmed=True, id=user.secret_user_id)
+        template = settings.TEXT_MESSAGE_FROM_SANTA
+
+    # A simultaneous block can cancel the draft while we are looking up the pair.
+    claimed = await User.filter(id=user.id, confirmed=True, status=user.status).update(status='')
+    if not claimed:
+        await message.answer(text='Отправка отменена. Выберите команду заново.')
+        return
+    if len(targets) != 1 or targets[0].id == user.id:
+        await message.answer(text=PAIR_UNAVAILABLE)
+        return
+
+    target = targets[0]
+    text = template.format(message=message.text)
+    try:
+        await message.bot.send_message(chat_id=target.tg_id, text=text, parse_mode=None)
+    except (TelegramAPIError, OSError) as error:
+        if is_blocked_error(error):
+            await handle_block(message.bot, target.tg_id)
+            await message.answer(text='Сообщение не доставлено. После смены пары отправьте его заново.')
+        else:
+            logger.warning('Delivery to %s failed: %s', target.id, error)
+            await message.answer(text='Не удалось подтвердить доставку. Повторите команду позже.')
+        return
+
+    await ModelMessage.create(from_user=user, to_user=target, text=text)
+    await message.answer(text=settings.TEXT_MESSAGE_SENT_SUCCESS)
+
+
 @router.message()
 async def main_message(message: Message) -> None:
     user = await get_or_create_user(message.from_user)
 
-    if user.status == 'send-santa':
-        santa = await User.get(secret_user_id=user.id)
-        try:
-            await message.bot.send_message(
-                chat_id=santa.tg_id,
-                text=settings.TEXT_MESSAGE_FROM_RECIPIENT.format(message=message.text),
-                parse_mode=None,
-            )
-        except Exception as e:
-            print(e)
-            await message.answer(text=settings.TEXT_SANTA_BITCH.format(user=santa))
-            await santa.delete()
-            await message.bot.send_message(
-                chat_id=settings.ADMIN_GROUP_ID,
-                text=f'Заблокировал бота\n{settings.TEXT_MODERATION_USER_DATA}'.format(user=santa),
-            )
-        await ModelMessage.create(from_user=user, to_user=santa, text=settings.TEXT_MESSAGE_FROM_RECIPIENT.format(message=message.text))
-        user.status = ''
-        await user.save()
-        await message.answer(text=settings.TEXT_MESSAGE_SENT_SUCCESS)
-        return
-
-    if user.status == 'send-recipient':
-        recipient = await User.get(id=user.secret_user_id)
-        try:
-            await message.bot.send_message(
-                chat_id=recipient.tg_id,
-                text=settings.TEXT_MESSAGE_FROM_SANTA.format(message=message.text),
-                parse_mode=None,
-            )
-        except Exception as e:
-            print(e)
-            await message.answer(text=settings.TEXT_RECIPIENT_BITCH.format(user=recipient))
-            await recipient.delete()
-            await message.bot.send_message(
-                chat_id=settings.ADMIN_GROUP_ID,
-                text=f'Заблокировал бота\n{settings.TEXT_MODERATION_USER_DATA}'.format(user=recipient),
-            )
-        await ModelMessage.create(from_user=user, to_user=recipient, text=settings.TEXT_MESSAGE_FROM_SANTA.format(message=message.text))
-        user.status = ''
-        await user.save()
-        await message.answer(text=settings.TEXT_MESSAGE_SENT_SUCCESS)
+    if user.status in ('send-santa', 'send-recipient'):
+        await relay_message(message, user)
         return
 
     if user.secret_user_id:
-        await message.answer(text=settings.TEXT_EVENT_STARTED)
+        await show_recipient(message, user)
         return
 
     if not settings.REGISTRATION_START_DATE <= datetime.now() <= settings.REGISTRATION_END_DATE:

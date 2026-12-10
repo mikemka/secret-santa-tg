@@ -82,9 +82,6 @@ TEXT_ADMIN_STOP_EVENT_USERS_NOTIFIED = getenv('TEXT_ADMIN_STOP_EVENT_USERS_NOTIF
 TEXT_EVENT_STARTED = getenv('TEXT_EVENT_STARTED').replace('\\n', '\n')
 TEXT_EVENT_STOPPED = getenv('TEXT_EVENT_STOPPED').replace('\\n', '\n')
 
-TEXT_SANTA_BITCH = getenv('TEXT_SANTA_BITCH').replace('\\n', '\n')
-TEXT_RECIPIENT_BITCH = getenv('TEXT_RECIPIENT_BITCH').replace('\\n', '\n')
-
 TEXT_MESSAGE_TO_SANTA = getenv('TEXT_MESSAGE_TO_SANTA').replace('\\n', '\n')
 TEXT_MESSAGE_TO_RECIPIENT = getenv('TEXT_MESSAGE_TO_RECIPIENT').replace('\\n', '\n')
 TEXT_MESSAGE_FROM_SANTA = getenv('TEXT_MESSAGE_FROM_SANTA').replace('\\n', '\n')

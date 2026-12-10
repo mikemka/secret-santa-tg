@@ -20,10 +20,11 @@ def create_bot() -> Bot:
     )
 
 
-async def on_startup(bot: Bot) -> None:
+async def on_startup(bot: Bot, dispatcher: Dispatcher) -> None:
     await bot.set_webhook(
         f"{settings.BASE_WEBHOOK_URL}/{settings.WEBHOOK_PATH}",
         secret_token=settings.WEBHOOK_SECRET,
+        allowed_updates=dispatcher.resolve_used_update_types(),
     )
 
 
