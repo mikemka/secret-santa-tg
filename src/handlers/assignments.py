@@ -7,6 +7,7 @@ from aiogram.types import ChatMemberUpdated
 
 import settings
 from database.actions import AssignmentError, reassign_blocked
+from database.models import User
 
 
 router = Router(name=__name__)
@@ -26,6 +27,26 @@ async def notify(bot: Bot, chat_id: int, text: str) -> bool:
     return True
 
 
+async def notify_reassignment(bot: Bot, santa: User, recipient: User) -> str:
+    santa_ok = await notify(
+        bot, santa.tg_id,
+        f'Ваш прежний подопечный выбыл. Новый подопечный — '
+        f'{recipient.name} {recipient.surname} {recipient.additional_info}.\n'
+        'Чтобы написать ему, используйте /send_recipient.',
+    )
+    recipient_ok = await notify(
+        bot, recipient.tg_id,
+        'У вас новый Тайный Санта! Чтобы написать ему, используйте /send_santa. '
+        'Если вы уже отправляли пожелания, отправьте их ещё раз.',
+    )
+    report = ''
+    if not santa_ok:
+        report += '\nНе удалось уведомить Санту.'
+    if not recipient_ok:
+        report += '\nНе удалось уведомить подопечного.'
+    return report
+
+
 async def handle_block(bot: Bot, tg_id: int) -> None:
     try:
         pair = await reassign_blocked(tg_id)
@@ -38,22 +59,8 @@ async def handle_block(bot: Bot, tg_id: int) -> None:
 
     # Telegram calls happen after commit. A failed notice must not undo the draw.
     santa, recipient = pair
-    santa_ok = await notify(
-        bot, santa.tg_id,
-        f'Ваш прежний подопечный выбыл. Новый подопечный — '
-        f'{recipient.name} {recipient.surname} {recipient.additional_info}.\n'
-        'Чтобы написать ему, используйте /send_recipient.',
-    )
-    recipient_ok = await notify(
-        bot, recipient.tg_id,
-        'У вас новый Тайный Санта! Чтобы написать ему, используйте /send_santa. '
-        'Если вы уже отправляли пожелания, отправьте их ещё раз.',
-    )
     report = f'Участник {tg_id} заблокировал бота. Новая пара по ID в базе: {santa.id} → {recipient.id}.'
-    if not santa_ok:
-        report += '\nНе удалось уведомить Санту.'
-    if not recipient_ok:
-        report += '\nНе удалось уведомить подопечного.'
+    report += await notify_reassignment(bot, santa, recipient)
     await notify(bot, settings.ADMIN_GROUP_ID, report)
 
 

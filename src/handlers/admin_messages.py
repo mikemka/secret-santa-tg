@@ -2,14 +2,15 @@ from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import BufferedInputFile, Message
 from aiogram.filters import Command, CommandObject
-from database.actions import get_or_create_user
+from database.actions import AssignmentError, delete_user, get_or_create_user
 from database.models import User, Message as ModelMessage
-from handlers.assignments import is_blocked_error
+from handlers.assignments import is_blocked_error, notify_reassignment
 from datetime import datetime
 import keyboards
 import settings
 from random import shuffle
 from tortoise.expressions import Q
+from tortoise.exceptions import DoesNotExist
 
 
 router = Router(name=__name__)
@@ -182,20 +183,32 @@ async def count_users(message: Message) -> None:
 
 @router.message(Command(commands=['del_user']))
 async def del_user(message: Message, command: CommandObject) -> None:
-    user_id = command.args
-    
-    if user_id is None or not user_id.isdigit():
+    try:
+        user_id = int(command.args or '')
+    except ValueError:
         await message.answer('<code>/del_user [tg_id]</code>')
         return
-    
-    user = await User.get_or_none(tg_id=user_id)
-
-    if user is None:
-        await message.answer('Пользователь не найден')
+    if not 0 < user_id < 2**63:
+        await message.answer('<code>/del_user [tg_id]</code>')
         return
-    
-    await user.delete()
-    await message.answer('Пользователь удален')
+
+    try:
+        pair = await delete_user(user_id)
+    except DoesNotExist:
+        await message.answer('Пользователь не найден')
+        return
+    except AssignmentError as error:
+        await message.answer(f'Пользователь {user_id} не удалён. {error} Нужна ручная проверка.')
+        return
+
+    report = f'Пользователь {user_id} удалён.'
+    if pair is None:
+        report += ' Назначений у него не было, переназначение не требовалось.'
+    else:
+        santa, recipient = pair
+        report += f' Цепочка восстановлена. Новая пара по Telegram ID: {santa.tg_id} → {recipient.tg_id}.'
+        report += await notify_reassignment(message.bot, santa, recipient)
+    await message.answer(report)
 
 
 @router.message(Command(commands=['add_user']))

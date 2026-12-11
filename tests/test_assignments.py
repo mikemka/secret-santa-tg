@@ -7,8 +7,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError
+from aiogram.filters import CommandObject
 from aiogram.methods import SendMessage
-from aiogram.types import ChatMemberUpdated
+from aiogram.types import ChatMemberUpdated, Message as TelegramMessage
 from dotenv import dotenv_values
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,7 +17,7 @@ sys.path.insert(0, str(ROOT / 'src'))
 with patch.dict(os.environ, dotenv_values(ROOT / '.env.example')):
     os.environ.update(ADMIN_GROUP_ID='-100', DB_URL='sqlite://:memory:')
     import settings
-    from database.actions import AssignmentError, init_db, reassign_blocked, shutdown_db
+    from database.actions import AssignmentError, delete_user, init_db, reassign_blocked, shutdown_db
     from database.models import Message, User
     from handlers import admin_messages, assignments, messages
 
@@ -144,6 +145,133 @@ class AssignmentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_delivery_after_reassignment(self):
         await reassign_blocked(102)
+        for uid, status, target in [(1, 'send-recipient', 3), (3, 'send-santa', 1)]:
+            msg = await self.relay(uid, status)
+            self.assertEqual(self.bot.send_message.await_args.kwargs['chat_id'], 100 + target)
+            msg.answer.assert_awaited_once_with(text=settings.TEXT_MESSAGE_SENT_SUCCESS)
+        self.assertEqual(await Message.all().order_by('id').values_list('from_user_id', 'to_user_id'),
+                         [(1, 3), (3, 1)])
+
+    async def delete_command(self, args='102'):
+        msg = SimpleNamespace(bot=self.bot, answer=AsyncMock())
+        await admin_messages.del_user(msg, CommandObject(prefix='/', command='del_user', args=args))
+        return msg
+
+    async def test_delete_before_draw_reports_removal_without_reassignment(self):
+        await User.all().update(secret_user_id=None)
+        msg = await self.delete_command()
+        self.assertIsNone(await User.get_or_none(tg_id=102))
+        self.assertEqual(await self.links(), {1: None, 3: None, 4: None})
+        self.bot.send_message.assert_not_awaited()
+        msg.answer.assert_awaited_once()
+        self.assertIn('102 удалён', msg.answer.await_args.args[0])
+        self.assertIn('переназначение не требовалось', msg.answer.await_args.args[0])
+
+    async def test_delete_after_draw_reconnects_notifies_and_reports(self):
+        await User.filter(id=1).update(status='send-recipient')
+        await User.filter(id__in=[3, 4]).update(status='send-santa')
+        msg = await self.delete_command(' 102 ')
+        self.assertIsNone(await User.get_or_none(tg_id=102))
+        self.assertEqual(await self.links(), {1: 3, 3: 4, 4: 1})
+        self.assertEqual(await User.all().order_by('id').values_list('status', flat=True),
+                         ['', '', 'send-santa'])
+        calls = [call.kwargs for call in self.bot.send_message.await_args_list]
+        self.assertEqual([call['chat_id'] for call in calls], [101, 103])
+        self.assertIn('Name3', calls[0]['text'])
+        self.assertNotIn('Name1', calls[1]['text'])
+        self.assertNotIn('101', calls[1]['text'])
+        msg.answer.assert_awaited_once()
+        self.assertIn('102 удалён', msg.answer.await_args.args[0])
+        self.assertIn('101 → 103', msg.answer.await_args.args[0])
+
+    async def test_delete_unassigned_user_during_draw_preserves_pairs(self):
+        initial = await self.links()
+        await User.create(tg_id=105, tg_first_name='Unassigned', confirmed=True)
+        msg = await self.delete_command('105')
+        self.assertIsNone(await User.get_or_none(tg_id=105))
+        self.assertEqual(await self.links(), initial)
+        self.bot.send_message.assert_not_awaited()
+        self.assertIn('переназначение не требовалось', msg.answer.await_args.args[0])
+
+    async def test_delete_invalid_or_missing_user_preserves_pairs(self):
+        initial = await self.links()
+        for args in (None, '', 'abc', '101 102', '-1', '0', '²', str(2**63)):
+            with self.subTest(args=args):
+                msg = await self.delete_command(args)
+                msg.answer.assert_awaited_once_with('<code>/del_user [tg_id]</code>')
+        msg = await self.delete_command('999')
+        msg.answer.assert_awaited_once_with('Пользователь не найден')
+        self.assertEqual(await self.links(), initial)
+        self.bot.send_message.assert_not_awaited()
+
+    async def test_delete_last_pair_is_rejected_without_self_assignment(self):
+        await User.filter(id__in=[3, 4]).delete()
+        await User.filter(id=2).update(secret_user_id=1)
+        msg = await self.delete_command()
+        self.assertEqual(await self.links(), {1: 2, 2: 1})
+        self.assertIn('не удалён', msg.answer.await_args.args[0])
+        self.assertIn('самому себе', msg.answer.await_args.args[0])
+        self.bot.send_message.assert_not_awaited()
+
+    async def test_delete_broken_draw_reports_error_without_changes(self):
+        for fields in ({'secret_user_id': None}, {'secret_user_id': 999}, {'confirmed': False}):
+            with self.subTest(fields=fields):
+                await User.filter(id=2).update(confirmed=True, secret_user_id=3)
+                await User.filter(id=2).update(**fields)
+                initial = await User.all().order_by('id').values()
+                msg = await self.delete_command()
+                self.assertEqual(await User.all().order_by('id').values(), initial)
+                self.assertIn('не удалён', msg.answer.await_args.args[0])
+                self.assertIn('разрыв или повтор', msg.answer.await_args.args[0])
+        self.bot.send_message.assert_not_awaited()
+
+    async def test_delete_failure_rolls_back_reassignment_and_drafts(self):
+        await User.filter(id=1).update(status='send-recipient')
+        await User.filter(id=3).update(status='send-santa')
+        initial = await User.all().order_by('id').values()
+        with patch.object(User, 'delete', side_effect=RuntimeError('delete failed')):
+            with self.assertRaises(RuntimeError):
+                await delete_user(102)
+        self.assertEqual(await User.all().order_by('id').values(), initial)
+
+    async def test_failed_delete_notices_still_report_committed_changes(self):
+        self.bot.send_message.side_effect = [delivery_error(), ConnectionResetError()]
+        with self.assertLogs(assignments.logger, 'ERROR'):
+            msg = await self.delete_command()
+        self.assertIsNone(await User.get_or_none(tg_id=102))
+        self.assertEqual(await self.links(), {1: 3, 3: 4, 4: 1})
+        self.assertEqual(self.bot.send_message.await_count, 2)
+        msg.answer.assert_awaited_once()
+        report = msg.answer.await_args.args[0]
+        self.assertIn('102 удалён', report)
+        self.assertIn('101 → 103', report)
+        self.assertIn('Не удалось уведомить Санту', report)
+        self.assertIn('Не удалось уведомить подопечного', report)
+
+    async def test_delete_command_only_runs_and_confirms_in_admin_chat(self):
+        for chat_id in (101, -999, settings.ADMIN_GROUP_ID):
+            message = TelegramMessage.model_validate({
+                'message_id': 1, 'date': 1, 'text': '/del_user 102',
+                'chat': {'id': chat_id, 'type': 'private' if chat_id > 0 else 'supergroup'},
+                'from': {'id': 101, 'is_bot': False, 'first_name': 'Admin'},
+                'entities': [{'type': 'bot_command', 'offset': 0, 'length': 9}],
+            }).as_(self.bot)
+            with patch.object(TelegramMessage, 'answer', new_callable=AsyncMock) as answer:
+                await admin_messages.router.propagate_event('message', message, bot=self.bot)
+                if chat_id != settings.ADMIN_GROUP_ID:
+                    answer.assert_not_awaited()
+                    self.bot.send_message.assert_not_awaited()
+                    self.assertIsNotNone(await User.get_or_none(tg_id=102))
+                else:
+                    answer.assert_awaited_once()
+                    self.assertIn('102 удалён', answer.await_args.args[0])
+        self.assertIsNone(await User.get_or_none(tg_id=102))
+
+    async def test_delivery_after_delete_and_repeated_command(self):
+        await self.delete_command()
+        msg = await self.delete_command()
+        msg.answer.assert_awaited_once_with('Пользователь не найден')
+        self.assertEqual(self.bot.send_message.await_count, 2)
         for uid, status, target in [(1, 'send-recipient', 3), (3, 'send-santa', 1)]:
             msg = await self.relay(uid, status)
             self.assertEqual(self.bot.send_message.await_args.kwargs['chat_id'], 100 + target)
